@@ -186,19 +186,10 @@ function loadInitialTheme(): "light" | "dark" {
 
 function toPlaceSelection(
   place: PlaceResult | null,
-  fallbackCode?: string | null,
-  fallbackText?: string | null,
 ): PlaceSelection | null {
-  if (!place) {
-    if (!fallbackCode && !fallbackText) return null;
+  if (!place) return null;
 
-    return {
-      code: (fallbackCode || "").toUpperCase(),
-      label: fallbackText || fallbackCode || "",
-    };
-  }
-
-  const code = (place.iata_code || fallbackCode || "").toUpperCase();
+  const code = (place.iata_code || "").toUpperCase();
 
   const baseLabel =
     place.display_name || place.city_name || place.name || place.airport_name;
@@ -216,51 +207,76 @@ function toPlaceSelection(
   };
 }
 
+function exactCityMatches(places: PlaceResult[], query: string): PlaceResult[] {
+  const normalizedQuery = query.trim().toLowerCase();
+  const exactCities = places.filter((place) => {
+    if (place.type?.toLowerCase() !== "city") return false;
+
+    return [place.name, place.city_name].some(
+      (name) => name?.trim().toLowerCase() === normalizedQuery,
+    );
+  });
+
+  return Array.from(
+    new Map(
+      exactCities.map((place, index) => [
+        place.id || `${place.name || place.city_name}-${index}`,
+        place,
+      ]),
+    ).values(),
+  );
+}
+
+function hasValidCoordinates(
+  latitude: number | null | undefined,
+  longitude: number | null | undefined,
+): boolean {
+  return (
+    typeof latitude === "number" &&
+    Number.isFinite(latitude) &&
+    latitude >= -90 &&
+    latitude <= 90 &&
+    typeof longitude === "number" &&
+    Number.isFinite(longitude) &&
+    longitude >= -180 &&
+    longitude <= 180
+  );
+}
+
+function hotelCityQuery(destination: PlaceSelection): string {
+  const label = destination.label.trim();
+  const cityLabel = (label.split(" — ")[0] || label)
+    .replace(/\s*\([A-Za-z]{3}\)\s*$/, "")
+    .trim();
+
+  return cityLabel || destination.code.trim();
+}
+
 async function resolvePlaceByQuery(
   queryOrCode: string | null | undefined,
+  mode: "city" | "iata" = "city",
 ): Promise<PlaceResult | null> {
   const trimmed = (queryOrCode || "").trim();
-
   if (trimmed.length < 2) return null;
 
   try {
     const res = await api.searchPlaces(trimmed);
     const list = res.places || [];
 
-    if (list.length === 0) return null;
-
-    const isIataCode = /^[A-Za-z]{3}$/.test(trimmed);
-
-    if (isIataCode) {
-      const exact = list.find(
-        (place) => place.iata_code?.toUpperCase() === trimmed.toUpperCase(),
-      );
-
-      return exact || null;
-    }
-
-    const normalizedQuery = trimmed.toLowerCase();
-
-    const cityMatch = list.find((place) => {
-      const city = (place.city_name || "").toLowerCase();
-      const name = (place.name || "").toLowerCase();
-      const display = (place.display_name || "").toLowerCase();
+    if (mode === "iata") {
+      if (!/^[A-Za-z]{3}$/.test(trimmed)) return null;
 
       return (
-        city === normalizedQuery ||
-        name === normalizedQuery ||
-        display === normalizedQuery
+        list.find(
+          (place) =>
+            place.iata_code?.toUpperCase() === trimmed.toUpperCase(),
+        ) || null
       );
-    });
+    }
 
-    return (
-      cityMatch ||
-      list.find(
-        (place) => (place.city_name || "").toLowerCase() === normalizedQuery,
-      ) ||
-      list[0] ||
-      null
-    );
+    // City names are resolved only against exact city results, never IATA codes.
+    const matches = exactCityMatches(list, trimmed);
+    return matches.length === 1 ? matches[0] : null;
   } catch {
     return null;
   }
@@ -740,31 +756,37 @@ function App() {
     );
 
     try {
-      let latitude = params.destination.latitude;
-      let longitude = params.destination.longitude;
+      const cityQuery = hotelCityQuery(params.destination);
+      const lookup = cityQuery
+        ? await api.searchPlaces(cityQuery)
+        : { places: [] };
+      const matches = exactCityMatches(lookup.places || [], cityQuery);
 
-      let destLabel = params.destination.label || params.destination.code;
-
-      if (latitude == null || longitude == null) {
-        const lookup = await resolvePlaceByQuery(
-          params.destination.code || params.destination.label,
-        );
-
-        if (lookup) {
-          latitude = lookup.latitude;
-          longitude = lookup.longitude;
-
-          destLabel =
-            toPlaceSelection(lookup, params.destination.code, destLabel)
-              ?.label || destLabel;
-        }
+      if (matches.length !== 1) {
+        replaceMessage(convId, loadingId, {
+          id: loadingId,
+          role: "assistant",
+          text:
+            matches.length > 1
+              ? `I found multiple exact city matches for "${cityQuery}". Please select the correct city (include its region or country) before I search hotels.`
+              : `I couldn't find an exact city match for "${cityQuery}". Please select or provide the correct city before I search hotels.`,
+          createdAt: new Date().toISOString(),
+          ...(matches.length > 1 ? { places: matches } : {}),
+        });
+        return;
       }
 
-      if (latitude == null || longitude == null) {
+      const city = matches[0];
+      const latitude = city.latitude;
+      const longitude = city.longitude;
+
+      if (!hasValidCoordinates(latitude, longitude)) {
         throw new Error(
-          "Could not resolve the hotel destination coordinates. Please select a valid destination.",
+          `The city match for "${cityQuery}" has no valid coordinates. Please select another destination.`,
         );
       }
+
+      const destLabel = toPlaceSelection(city)?.label || cityQuery;
 
       const res = await api.searchStays({
         latitude,
@@ -1702,22 +1724,26 @@ function App() {
     const plan = chatResponse.travel_plan;
 
     let sharedDestinationPlace: PlaceSelection | null = null;
+    let sharedDestinationCityName = "";
 
     if (plan.intent === "flight" || plan.intent === "both") {
       try {
         const [originResolved, destinationResolved] = await Promise.all([
-          resolvePlaceByQuery(plan.origin_iata),
-          resolvePlaceByQuery(plan.destination_iata),
+          resolvePlaceByQuery(plan.origin_iata, "iata"),
+          resolvePlaceByQuery(plan.destination_iata, "iata"),
         ]);
 
-        const originPlace = toPlaceSelection(originResolved, plan.origin_iata);
-
-        const destinationPlace = toPlaceSelection(
-          destinationResolved,
-          plan.destination_iata,
-        );
+        const originPlace = toPlaceSelection(originResolved);
+        const destinationPlace = toPlaceSelection(destinationResolved);
 
         sharedDestinationPlace = destinationPlace;
+        sharedDestinationCityName = (
+          destinationResolved?.city_name ||
+          (destinationResolved?.type?.toLowerCase() === "city"
+            ? destinationResolved.name
+            : "") ||
+          ""
+        ).trim();
 
         if (
           originPlace?.code.length === 3 &&
@@ -1762,28 +1788,27 @@ function App() {
       try {
         const rawHotelDestination = (plan.hotel_destination || "").trim();
 
-        const hotelDestinationIsIata = /^[A-Za-z]{3}$/.test(
-          rawHotelDestination,
-        );
-
-        let hotelPlace: PlaceSelection | null = null;
-
-        if (
-          plan.intent === "both" &&
-          sharedDestinationPlace &&
-          (!rawHotelDestination || hotelDestinationIsIata)
-        ) {
-          hotelPlace = sharedDestinationPlace;
-        } else {
-          const hotelQuery = rawHotelDestination || plan.destination_iata;
-
-          const hotelResolved = await resolvePlaceByQuery(hotelQuery);
-
-          hotelPlace = toPlaceSelection(hotelResolved, null, hotelQuery);
+        if (!rawHotelDestination) {
+          appendMessages(convId, {
+            id: makeId(),
+            role: "assistant",
+            text: "Which city should I search hotels in? Please provide the hotel destination by city name.",
+            createdAt: new Date().toISOString(),
+          });
+          return;
         }
 
+        const hotelDestinationMatchesFlight =
+          plan.intent === "both" &&
+          sharedDestinationPlace &&
+          sharedDestinationCityName.toLowerCase() ===
+            rawHotelDestination.toLowerCase();
+        const hotelPlace: PlaceSelection =
+          hotelDestinationMatchesFlight && sharedDestinationPlace
+            ? sharedDestinationPlace
+            : { code: "", label: rawHotelDestination };
+
         if (
-          hotelPlace &&
           isFutureDate(plan.hotel_check_in) &&
           isFutureDate(plan.hotel_check_out) &&
           new Date(`${plan.hotel_check_out}T00:00:00`) >
