@@ -207,20 +207,28 @@ function toPlaceSelection(
   };
 }
 
+
 function exactCityMatches(places: PlaceResult[], query: string): PlaceResult[] {
   const normalizedQuery = query.trim().toLowerCase();
-  const exactCities = places.filter((place) => {
-    if (place.type?.toLowerCase() !== "city") return false;
 
+  const exactMatches = places.filter((place) => {
     return [place.name, place.city_name].some(
       (name) => name?.trim().toLowerCase() === normalizedQuery,
     );
   });
 
+  const cityResults = exactMatches.filter(
+    (place) => place.type?.toLowerCase() === "city",
+  );
+
+  const results = cityResults.length > 0 ? cityResults : exactMatches;
+
   return Array.from(
     new Map(
-      exactCities.map((place, index) => [
-        place.id || `${place.name || place.city_name}-${index}`,
+      results.map((place, index) => [
+        (place.city_name || place.name || `${index}`)
+          .trim()
+          .toLowerCase(),
         place,
       ]),
     ).values(),
